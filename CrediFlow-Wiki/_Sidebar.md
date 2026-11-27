@@ -1,0 +1,15 @@
+**CrediFlow**
+
+* [Inicio](Home)
+* [1. Contexto del problema](01-Contexto-del-Problema)
+* [2. API REST](02-API-REST)
+* [3. Diseño de pantallas](03-Diseno-de-Pantallas)
+* [4. Flujo de navegación](04-Flujo-de-Navegacion)
+* [5. Monetización](05-Modelo-de-Monetizacion)
+* [6. Visibilidad](06-Estrategia-de-Visibilidad)
+* [7. Riesgos](07-Riesgos-y-Mitigaciones)
+* [8. Estudio de mercado](08-Estudio-de-Mercado)
+* [9. Diferenciadores](09-Diferenciadores)
+* [10. Roadmap](10-Roadmap)
+* [11. Instalación](11-Guia-de-Instalacion)
+* [12. Diagramas](12-Diagramas)

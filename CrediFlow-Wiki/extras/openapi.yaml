@@ -1,0 +1,407 @@
+openapi: 3.0.3
+info:
+  title: CrediFlow API
+  version: 1.0.0
+  description: |
+    API REST del sistema de préstamos CrediFlow (Node.js + Express + SQL Server).
+
+    **Autenticación:** JWT en el header `Authorization: Bearer <token>`. El token se obtiene en
+    `POST /login` o `POST /users` y vence a la hora.
+
+    **Roles:** `cliente` y `admin`. Los endpoints de administración responden 403 a un cliente.
+
+    **Formato de error:** `{ "code": "...", "message": "..." }`.
+servers:
+  - url: http://localhost:3000
+    description: Desarrollo local (en el celular usa la IP de tu PC en la red WiFi)
+
+tags:
+  - name: Autenticación
+  - name: Préstamos (cliente)
+  - name: Administración
+
+paths:
+  /users:
+    post:
+      tags: [Autenticación]
+      summary: Registrar un usuario (rol cliente)
+      description: Crea la cuenta con la contraseña guardada como hash bcrypt. El rol siempre es `cliente`; no se puede elegir desde la petición. Devuelve el usuario y un token, por lo que quien se registra queda con sesión iniciada.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Usuario creado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409':
+          description: Ya existe una cuenta con ese correo
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: CONFLICT, message: Ya existe una cuenta con ese correo }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /login:
+    post:
+      tags: [Autenticación]
+      summary: Iniciar sesión
+      description: Verifica el correo y compara la contraseña contra el hash guardado. Devuelve el usuario (sin contraseña) y el token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Sesión iniciada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: Correo o contraseña incorrectos
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: UNAUTHORIZED, message: Correo o contraseña incorrectos }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /loans:
+    post:
+      tags: [Préstamos (cliente)]
+      summary: Solicitar un préstamo
+      description: |
+        Crea una solicitud en estado `pending`. El dueño del préstamo sale del token, no del body.
+
+        Reglas: monto mayor a 0, cuotas entre 1 y 60, y el cliente no puede tener un préstamo en mora.
+        La aprobación la decide después un administrador.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateLoanRequest' }
+      responses:
+        '201':
+          description: Solicitud creada en estado pending
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Loan' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: El cliente tiene un préstamo en mora
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: CONFLICT, message: Tienes un préstamo en mora, no puedes solicitar otro }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /loans/{id}/payments:
+    post:
+      tags: [Préstamos (cliente)]
+      summary: Registrar un pago sobre un préstamo propio
+      description: |
+        Solo aplica a préstamos `approved` o `mora` del usuario del token. El pago no puede superar el saldo
+        pendiente. Si el saldo llega a 0, el préstamo pasa a `paid`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/LoanId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterPaymentRequest' }
+      responses:
+        '201':
+          description: Pago registrado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+        '400':
+          description: Monto inválido, mayor al saldo, o préstamo que no admite pagos
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: BAD_REQUEST, message: El pago no puede ser mayor al saldo pendiente }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: El préstamo no existe o no pertenece al usuario
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: NOT_FOUND, message: Préstamo no encontrado }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /users/{id}/loans:
+    get:
+      tags: [Préstamos (cliente)]
+      summary: Historial de préstamos de un usuario
+      description: Un cliente solo puede consultar su propio id; un admin puede consultar el de cualquiera. Cada préstamo incluye el total pagado y el saldo pendiente, calculados en el servidor. Se ordenan del más reciente al más antiguo.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Id del usuario
+          schema: { type: integer, example: 1 }
+      responses:
+        '200':
+          description: Lista de préstamos (puede estar vacía)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/LoanWithBalance' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /loans/pending:
+    get:
+      tags: [Administración]
+      summary: Listar solicitudes pendientes (solo admin)
+      description: Devuelve cada solicitud con los datos del cliente y el resultado de las reglas de aprobación (cupo según historial y máximo de préstamos activos).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Solicitudes pendientes, de la más antigua a la más reciente
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PendingLoan' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /loans/{id}/approve:
+    patch:
+      tags: [Administración]
+      summary: Aprobar una solicitud (solo admin)
+      description: Solo si el préstamo está `pending` y cumple las reglas. El servidor vuelve a evaluarlas, aunque la app ya las haya mostrado.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/LoanId'
+      responses:
+        '200': { $ref: '#/components/responses/MessageOk' }
+        '400':
+          description: No cumple las reglas de aprobación
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { code: RULES_NOT_MET, message: El monto supera el cupo del cliente (1000000) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: Préstamo no encontrado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: El préstamo no está pendiente
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /loans/{id}/reject:
+    patch:
+      tags: [Administración]
+      summary: Rechazar una solicitud (solo admin)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/LoanId'
+      responses:
+        '200': { $ref: '#/components/responses/MessageOk' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: El préstamo no existe o no está pendiente
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+  /loans/{id}/mora:
+    patch:
+      tags: [Administración]
+      summary: Marcar un préstamo aprobado como en mora (solo admin)
+      description: Disponible en la API; todavía no tiene botón en la app.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/LoanId'
+      responses:
+        '200': { $ref: '#/components/responses/MessageOk' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: El préstamo no existe o no está aprobado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/ServerError' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    LoanId:
+      name: id
+      in: path
+      required: true
+      description: Id del préstamo
+      schema: { type: integer, example: 3 }
+
+  responses:
+    BadRequest:
+      description: Datos faltantes o inválidos
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: BAD_REQUEST, message: Todos los campos son obligatorios }
+    Unauthorized:
+      description: Token ausente, inválido o vencido
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: UNAUTHORIZED, message: Token inválido o vencido }
+    Forbidden:
+      description: El rol o el usuario del token no tiene permiso
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: FORBIDDEN, message: No tienes permiso }
+    ServerError:
+      description: Error interno del servidor
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { code: SERVER_ERROR, message: Error al procesar la solicitud }
+    MessageOk:
+      description: Operación realizada
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { type: string, example: Préstamo aprobado }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        code: { type: string, example: BAD_REQUEST }
+        message: { type: string }
+
+    RegisterRequest:
+      type: object
+      required: [name, lastName, email, password]
+      properties:
+        name: { type: string, example: Ana }
+        lastName: { type: string, example: Gómez }
+        email: { type: string, format: email, example: ana@test.com }
+        password: { type: string, format: password, example: '1234' }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: ana@test.com }
+        password: { type: string, format: password, example: '1234' }
+
+    UserPublic:
+      type: object
+      properties:
+        Id: { type: integer, example: 1 }
+        Name: { type: string, example: Ana }
+        LastName: { type: string, example: Gómez }
+        Email: { type: string, example: ana@test.com }
+        Role: { type: string, enum: [cliente, admin], example: cliente }
+
+    AuthResponse:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/UserPublic' }
+        token:
+          type: string
+          description: JWT con el id y el rol del usuario. Vence en 1 hora.
+
+    CreateLoanRequest:
+      type: object
+      required: [amount, installments]
+      properties:
+        amount: { type: number, minimum: 0, exclusiveMinimum: true, example: 1000000 }
+        installments: { type: integer, minimum: 1, maximum: 60, example: 10 }
+
+    LoanStatus:
+      type: string
+      enum: [pending, approved, rejected, mora, paid]
+
+    Loan:
+      type: object
+      properties:
+        Id: { type: integer, example: 3 }
+        UserId: { type: integer, example: 1 }
+        Amount: { type: number, example: 1000000 }
+        Installments: { type: integer, example: 10 }
+        InstallmentValue: { type: number, example: 100000 }
+        Status: { $ref: '#/components/schemas/LoanStatus' }
+        CreatedAt: { type: string, format: date-time }
+
+    LoanWithBalance:
+      allOf:
+        - $ref: '#/components/schemas/Loan'
+        - type: object
+          properties:
+            totalPaid: { type: number, example: 300000 }
+            balance: { type: number, example: 700000 }
+
+    RegisterPaymentRequest:
+      type: object
+      required: [amount]
+      properties:
+        amount: { type: number, minimum: 0, exclusiveMinimum: true, example: 300000 }
+
+    Payment:
+      type: object
+      properties:
+        Id: { type: integer, example: 1 }
+        LoanId: { type: integer, example: 3 }
+        Amount: { type: number, example: 300000 }
+        PaymentDate: { type: string, format: date-time }
+
+    RulesResult:
+      type: object
+      properties:
+        maxAmount: { type: number, description: Cupo máximo del cliente según su historial, example: 1000000 }
+        activeLoans: { type: integer, description: Préstamos aprobados o en mora, example: 0 }
+        ok: { type: boolean }
+        reasons:
+          type: array
+          items: { type: string }
+          example: [El monto supera el cupo del cliente (1000000)]
+
+    PendingLoan:
+      type: object
+      properties:
+        Id: { type: integer }
+        UserId: { type: integer }
+        Amount: { type: number }
+        Installments: { type: integer }
+        InstallmentValue: { type: number }
+        Status: { type: string, example: pending }
+        CreatedAt: { type: string, format: date-time }
+        Name: { type: string }
+        LastName: { type: string }
+        Email: { type: string }
+        rules: { $ref: '#/components/schemas/RulesResult' }
